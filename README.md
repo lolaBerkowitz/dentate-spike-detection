@@ -2,7 +2,7 @@
 
 Detect candidate dentate spikes in laminar hippocampal LFP recordings, review their current source density (CSD) profiles and export labeled events to CellExplorer event files. Optional input let you exclude known confounding events, such as inter-ictal epileptiform (IED) acitvity or opto-stim artifacts,  during baseline estimation and candidate selection.
 
-**Research software, pre-release.** The detector does not independently identify IEDs. Numeric clusters are specific to one session. A reviewer assigns DS1 and DS2. Independent validation against blinded manual labels in epilepsy and control recordings is pending.
+**Research software, pre-release.** Numeric clusters are specific to one session. A reviewer assigns DS1 and DS2, or write-in. Independent validation against blinded manual labels in epilepsy and control recordings is pending.
 
 [Preview the notebook figures](#what-the-notebook-shows)
 
