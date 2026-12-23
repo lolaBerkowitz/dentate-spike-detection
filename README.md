@@ -1,6 +1,6 @@
 # Dentate spike detection
 
-Detect candidate dentate spikes in laminar hippocampal LFP recordings, review their current source density (CSD) profiles and export labeled events to CellExplorer. Optional interictal epileptiform discharge (IED) annotations let you exclude known discharges during baseline estimation and candidate selection.
+Detect candidate dentate spikes in laminar hippocampal LFP recordings, review their current source density (CSD) profiles and export labeled events to CellExplorer event files. Optional input let you exclude known confounding events, such as inter-ictal epileptiform (IED) acitvity or opto-stim artifacts,  during baseline estimation and candidate selection.
 
 **Research software, pre-release.** The detector does not independently identify IEDs. Numeric clusters are specific to one session. A reviewer assigns DS1 and DS2. Independent validation against blinded manual labels in epilepsy and control recordings is pending.
 
@@ -16,7 +16,7 @@ python -m pytest -q
 
 The demo injects three peaks into synthetic normalized traces. The noise reference removes the peak at 1.0 s. An annotated IED removes the peak at 1.6 s. The remaining peak is at 0.4 s. This exercises selection logic without a recording. Install with `python -m pip install -e .` for detection alone.
 
-Open [one session](notebooks/01_single_session.ipynb) in Jupyter or VS Code using that environment. Start by changing only the recording folder. Steps 1–4 stay in memory. Step 5 launches a desktop Qt window and writes event files when you click **Apply Labels**. For a cohort use [batch detection](notebooks/02_batch_detection.ipynb).
+Open [one session](notebooks/01_single_session.ipynb) in notebook. Start by defining the recoding basepath (path to your CellExplorer formatted session file). Steps 1–4 stay in memory. Step 5 launches a desktop Qt window and writes event files when you click **Apply Labels**. For a cohort use [batch detection](notebooks/02_batch_detection.ipynb).
 
 ## Minimal example
 
