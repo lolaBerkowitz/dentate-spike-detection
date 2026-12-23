@@ -2,6 +2,7 @@
 import os
 import pickle
 import warnings
+from .selection import review_layout
 
 # CSD
 import matplotlib.pyplot as plt
@@ -145,7 +146,7 @@ def _load_hilar_cluster_averages(
     exclude_outliers: bool | dict,
     window: tuple[float, float],
 ):
-    """Load event-windowed Hil-shank LFP and average it by cluster.
+    """Load event-windowed selected-shank LFP and average it by cluster.
 
     Parameters
     ----------
@@ -166,7 +167,7 @@ def _load_hilar_cluster_averages(
         Cluster identity to averaged LFP DataFrame, each shaped
         ``(n_timepoints, n_channels)``.
     pandas.DataFrame
-        Probe layout restricted to non-bad channels on the Hil shank.
+        Probe layout restricted to non-bad channels on the selected shank.
     dict
         Cluster identity to retained event count.
     """
@@ -205,29 +206,9 @@ def _load_hilar_cluster_averages(
         )
     shank_layout["channels"] = shank_layout["channels"].astype(int)
 
-    try:
-        channel_tags = npy.io.load_channel_tags(basepath) or {}
-    except (FileNotFoundError, IndexError, KeyError):
-        channel_tags = {}
-    hil_channels = _zero_based_tag_channels(channel_tags, "Hil")
-    if hil_channels.size == 0:
-        raise ValueError(f"No valid Hil channel tag found for {basepath}.")
-    hil_shanks = (
-        shank_layout.loc[shank_layout["channels"].isin(hil_channels), "shank"]
-        .dropna()
-        .unique()
+    shank_layout = review_layout(
+        shank_layout, event_metrics, basepath, npy.io.load_channel_tags
     )
-    if len(hil_shanks) != 1:
-        raise ValueError(
-            f"Hil tag channels {hil_channels.tolist()} must map to exactly one "
-            f"probe shank for {basepath}; found {hil_shanks.tolist()}."
-        )
-    shank_layout = shank_layout.loc[shank_layout["shank"] == hil_shanks[0]].copy()
-
-    bad_channels = _zero_based_tag_channels(channel_tags, "Bad")
-    shank_layout = shank_layout.loc[~shank_layout["channels"].isin(bad_channels)].copy()
-    if shank_layout.empty:
-        raise ValueError(f"No usable Hil-shank channels found for {basepath}.")
     channels = shank_layout["channels"].to_list()
 
     xml_data = npy.io.loadXML(basepath)
@@ -271,7 +252,7 @@ def _load_hilar_cluster_averages(
         if avg_signal.shape[1] != len(channels):
             raise ValueError(
                 "Peri-event average channel count does not match the loaded "
-                f"Hil shank: {avg_signal.shape[1]} != {len(channels)}."
+                f"selected shank: {avg_signal.shape[1]} != {len(channels)}."
             )
         avg_signal.columns = channels
         cluster_averages[cluster] = avg_signal
@@ -814,7 +795,7 @@ def save_ds_epoch(
     data[event_label] = {}
     data[event_label]["detectorinfo"] = {}
     data[event_label]["detectorinfo"]["detectorname"] = "dentate_spikes.detection.main"
-    data[event_label]["detectorinfo"]["version"] = "0.1.0"
+    data[event_label]["detectorinfo"]["version"] = "0.2.0"
     data[event_label]["timestamps"] = ds_epoch.data
     data[event_label]["peaks"] = ds_epoch.peaks
     data[event_label]["amplitudes"] = peak_voltage
@@ -845,6 +826,17 @@ def save_ds_epoch(
         "threshold_method",
         "detection_layer",
         "noise_rejection_enabled",
+        "noise_events_enabled",
+        "noise_event_source",
+        "noise_baseline_padding_s",
+        "noise_exclusion_padding_s",
+        "n_noise_excluded",
+        "csd_layout",
+        "bad_channels",
+        "molecular_channels",
+        "hilar_channel",
+        "max_hilar_channels",
+        "use_channel_tags",
         "ied_annotation_available",
         "ied_padding_s",
         "ied_exclusion_padding_s",
@@ -855,7 +847,7 @@ def save_ds_epoch(
         "sink_search_window_s",
     ):
         if key in settings:
-            params[key] = settings[key]
+            params[key] = settings[key] if settings[key] is not None else []
 
     data[event_label]["detectorinfo"]["detectionintervals"] = []
     data[event_label]["detectorinfo"]["detection_channel"] = detection_channel

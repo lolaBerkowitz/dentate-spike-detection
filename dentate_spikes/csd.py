@@ -2,6 +2,7 @@
 # ruff: noqa: N999
 
 import pickle
+from .selection import review_layout
 from pathlib import Path
 
 import matplotlib.colors as mcolors
@@ -516,7 +517,7 @@ def plot_session_csd_summary(
     """Return a figure of cluster averages for one session without saving it.
 
     Pass the event table from detection.main. Reload peri-event LFP on
-    the full Hil-tagged shank, excluding Bad contacts. Each panel estimates
+    the full selected shank, excluding Bad contacts. Each panel estimates
     CSD from its cluster's mean LFP and has an independent color scale.
     """
     window = _validate_summary_window(window)
@@ -553,47 +554,9 @@ def plot_session_csd_summary(
             f"{sorted(missing_layout_columns)}"
         )
 
-    # CellExplorer channel tags are one-based; probe-layout/LFP channel
-    # identifiers are zero-based. Restrict the full probe layout to the
-    # one shank containing the Hil tag, then omit explicitly bad channels.
-    try:
-        channel_tags = npy.io.load_channel_tags(basepath) or {}
-    except (FileNotFoundError, IndexError, KeyError):
-        channel_tags = {}
-
-    hil_channels = channel_tags.get("Hil", {})
-    if isinstance(hil_channels, dict):
-        hil_channels = hil_channels.get("channels", [])
-    if hil_channels is None:
-        hil_channels = []
-    hil_channels = np.asarray(hil_channels).reshape(-1)
-    if hil_channels.size == 0 or not np.isfinite(hil_channels.astype(float)).all():
-        raise ValueError(f"No valid Hil channel tag found for {basepath}.")
-    hil_channels = hil_channels.astype(int) - 1
-    shank_layout["channels"] = shank_layout["channels"].astype(int)
-    hil_shanks = (
-        shank_layout.loc[shank_layout["channels"].isin(hil_channels), "shank"]
-        .dropna()
-        .unique()
+    shank_layout = review_layout(
+        shank_layout, event_metrics, basepath, npy.io.load_channel_tags
     )
-    if len(hil_shanks) != 1:
-        raise ValueError(
-            f"Hil tag channels {hil_channels.tolist()} must map to exactly "
-            f"one probe shank for {basepath}; found {hil_shanks.tolist()}."
-        )
-    hil_shank = hil_shanks[0]
-    shank_layout = shank_layout.loc[shank_layout["shank"] == hil_shank].copy()
-
-    bad_channels = channel_tags.get("Bad", {})
-    if isinstance(bad_channels, dict):
-        bad_channels = bad_channels.get("channels", [])
-    if bad_channels is None:
-        bad_channels = []
-    bad_channels = np.asarray(bad_channels, dtype=int).reshape(-1) - 1
-    shank_layout = shank_layout.loc[~shank_layout["channels"].isin(bad_channels)].copy()
-    if shank_layout.empty:
-        raise ValueError(f"No usable probe channels found for {basepath}.")
-
     channels = shank_layout["channels"].to_list()
     xml_data = npy.io.loadXML(basepath)
     if xml_data is None:
@@ -625,7 +588,9 @@ def plot_session_csd_summary(
     n_clusters = len(clusters)
     n_shanks = len(shanks)
     if n_shanks != 1:
-        raise ValueError(f"Expected one Hil shank for {basepath}, found {n_shanks}.")
+        raise ValueError(
+            f"Expected one selected shank for {basepath}, found {n_shanks}."
+        )
 
     if figsize is None:
         dataset_figsize = npy.plotting.set_size(
@@ -702,8 +667,7 @@ def plot_saved_csd_summaries(
     """Save one hilar-shank CSD/LFP summary per detection result.
 
     The saved event-aligned LFP and CSD arrays are not used. Instead, the
-    function reloads every non-bad channel on the shank containing the
-    CellExplorer ``Hil`` channel tag from each session basepath, restricted
+    function reloads every non-bad channel on the selected shank from each session basepath, restricted
     to the merged peri-event windows needed for the plot, and computes a
     fresh average around the event peaks in each cluster.
     Each cluster is plotted as one column using :func:`plot_csd_by_shank`.

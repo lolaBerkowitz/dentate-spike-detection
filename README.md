@@ -25,7 +25,8 @@ from dentate_spikes import detection
 from dentate_spikes.csd import plot_session_csd_summary
 import matplotlib.pyplot as plt
 
-events, ds = detection.main("/path/to/Mouse01_day1")
+basepath = "/path/to/Mouse01_day1"
+events, ds = detection.main(basepath)
 print(ds.attrs)
 print(events.groupby("DS_label").size())
 fig = plot_session_csd_summary(events)
@@ -33,6 +34,42 @@ plt.show()
 ```
 
 The [recording checklist](docs/input_requirements.md) explains the LFP, EMG, geometry and channel tags. Inspect `ds.attrs["ied_annotation_available"]` and `ds.attrs["noise_rejection_enabled"]` before interpreting counts. Missing annotations and missing noise references have different consequences.
+
+## Manual channels and annotated noise events
+
+All channel arguments use zero-based Python indices. This example uses illustrative contacts. Check them against your own probe map.
+
+```python
+from dentate_spikes import detection
+import matplotlib.pyplot as plt
+
+channels = dict(
+    use_channel_tags=False,
+    detection_channel=12,
+    bad_channels=[2, 5],
+    reject_noise=False,
+    csd_layout="through_hilar",
+)
+detection.plot_channel_map(basepath, **channels)
+plt.show()
+events, ds = detection.main(basepath, **channels, noise_events=False)
+```
+
+Full-shank plots and review use the shank and bad contacts recorded during detection. Keep the returned DataFrame and dataset together. A detection contact can lie outside the classification span. Filled markers contribute to CSD. Open markers do not. Crosses mark bad contacts.
+
+| Setting | Behavior |
+| --- | --- |
+| `noise_events=False` | Skip loading annotations, rolling baseline masking and annotated peak exclusions |
+| `noise_events="auto"` (default) | Look for IED files and warn if absent |
+| `noise_events="optoStim"` | Read `<session>.optoStim.events.mat` using the matching structure name |
+| `noise_events=["IED", "optoStim"]` | Use both sources. Overlapping intervals count each excluded peak once |
+| `noise_events=intervals` | Accept a nelpy EpochArray or a DataFrame with start and stop in recording seconds |
+
+Explicit names must exist. For stimulation stored in a manipulation file, pass the corresponding loaded EpochArray. Set `noise_baseline_padding_s` and `noise_exclusion_padding_s` independently. Their defaults are 100 ms and 15 ms on each side. Zero padding keeps the underlying intervals active. Only the rolling baseline uses baseline masking. The independent `reject_noise` setting controls coincidence with a noise electrode.
+
+Check `ds.attrs["noise_event_source"]`, `n_noise_events`, `n_noise_excluded` and `noise_rejection_enabled`. The source distinguishes an explicit off setting from unavailable annotations. Use a new output version when rerunning old sessions.
+
+See [layout options and defaults](docs/parameter_selection.md#choosing-a-classification-span).
 
 ## Review and export
 

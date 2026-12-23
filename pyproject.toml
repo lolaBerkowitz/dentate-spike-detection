@@ -1,14 +1,14 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "dentate-spike-detection"
-version = "0.1.0"
+version = "0.2.0"
 description = "Laminar dentate spike detection and CellExplorer review with optional annotated IED controls"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
-license = {file = "LICENSE"}
+license = "MIT"
 dependencies = [
   "neuro-analysis-py @ git+https://github.com/ryanharvey1/neuro_py.git@f5a6da448f12151b335aac5f024c140d6b182e25",
   "kcsd @ git+https://github.com/Neuroinflab/kCSD-python.git@21418c5e0c81829673ab60b7c42c064c8bd52433",

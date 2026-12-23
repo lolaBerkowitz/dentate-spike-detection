@@ -24,6 +24,12 @@ def test_synthetic_controls():
 def test_missing_or_disabled_reference(monkeypatch, tag, enabled):
     monkeypatch.setattr(detection.loading, "load_channel_tags", lambda _: tag)
 
+    monkeypatch.setattr(
+        detection,
+        "get_mapped_channels",
+        lambda *a, **kw: pd.DataFrame({"channels": [0, 1]}),
+    )
+
     def check(path, channel, noise, **kwargs):
         assert channel == 0 and noise is None
         return [], {}, 1000

@@ -19,6 +19,7 @@ from scipy.ndimage import binary_closing, gaussian_filter1d
 from scipy.signal import find_peaks, iirnotch
 from scipy.stats import mode
 from dentate_spikes import clustering
+from . import selection
 from dentate_spikes.csd import compute_event_csd
 from dentate_spikes.io import load_ied_events
 
@@ -41,28 +42,38 @@ def _filter_detected_events(peaks, properties, keep):
     return peaks[keep], filtered
 
 
-def _exclude_annotated_ied_peaks(peaks, properties, ied_events, padding_s=0.015):
-    """Remove peaks inside IED intervals expanded on both sides."""
+def _exclude_noise_peaks(peaks, properties, events, padding_s=0.015):
+    """Remove peaks inside noise event intervals expanded on both sides."""
     if not np.isfinite(padding_s) or padding_s < 0:
-        raise ValueError("IED exclusion padding must be finite and non-negative")
+        raise ValueError(
+            "noise event exclusion padding must be finite and non-negative"
+        )
     peaks = np.asarray(peaks, dtype=float)
     excluded = np.zeros(peaks.size, dtype=bool)
-    if ied_events is None or ied_events.empty:
+    if events is None or events.empty:
         unchanged = {key: np.asarray(value) for key, value in properties.items()}
         return peaks, unchanged, excluded
-    if not {"start", "stop"}.issubset(ied_events):
-        raise ValueError("IED events must contain start and stop columns")
+    if not {"start", "stop"}.issubset(events):
+        raise ValueError("Noise events must contain start and stop columns")
 
-    intervals = ied_events[["start", "stop"]].to_numpy(dtype=float)
+    intervals = events[["start", "stop"]].to_numpy(dtype=float)
     if not np.isfinite(intervals).all() or np.any(intervals[:, 1] < intervals[:, 0]):
-        raise ValueError("IED intervals must contain finite, ordered bounds")
-    for start, stop in intervals:
-        excluded |= (peaks >= start - padding_s) & (peaks <= stop + padding_s)
+        raise ValueError("noise event intervals must contain finite, ordered bounds")
+    order = np.argsort(peaks)
+    bounds = intervals + np.array([-padding_s, padding_s])
+    excluded[order] = in_intervals(peaks[order], bounds)
     kept_peaks, kept_properties = _filter_detected_events(peaks, properties, ~excluded)
     return kept_peaks, kept_properties, excluded
 
 
-def _molecular_grid_rows(mapped_channels, grid_depths, channel_tags):
+def _exclude_annotated_ied_peaks(peaks, properties, ied_events, padding_s=0.015):
+    """Compatibility wrapper for older IED-specific callers."""
+    return _exclude_noise_peaks(peaks, properties, ied_events, padding_s)
+
+
+def _molecular_grid_rows(
+    mapped_channels, grid_depths, channel_tags, molecular_channels=None
+):
     """Map molecular-layer channel metadata onto the kCSD depth grid."""
     grid_depths = np.asarray(grid_depths, dtype=float).reshape(-1)
     channel_depths = (
@@ -71,26 +82,33 @@ def _molecular_grid_rows(mapped_channels, grid_depths, channel_tags):
     regions = mapped_channels["region"].astype(str)
     molecular = regions.str.contains("DGmol|molecular", case=False, regex=True)
 
-    if not molecular.any():
-        mol_tag = channel_tags.get("Mol", {}) if channel_tags else {}
-        mol_channels = (
-            np.asarray(mol_tag.get("channels", []), dtype=int).reshape(-1) - 1
+    if molecular_channels is not None and np.size(molecular_channels):
+        molecular = mapped_channels.channels.isin(molecular_channels)
+    elif not molecular.any():
+        molecular = mapped_channels.channels.isin(
+            selection.tagged(channel_tags or {}, "Mol")
         )
-        molecular = mapped_channels["channels"].isin(mol_channels)
     if not molecular.any():
         raise ValueError(
             "Fast-sink filtering requires a DGmol/molecular region or a Mol channel tag "
             "on the selected shank."
         )
 
-    molecular_depths = channel_depths[molecular.to_numpy()]
-    lower = float(np.min(molecular_depths))
-    upper = float(np.max(molecular_depths))
-    rows = np.flatnonzero((grid_depths >= lower) & (grid_depths <= upper))
-    if rows.size == 0:
-        center = float(np.mean(molecular_depths))
-        rows = np.array([int(np.argmin(np.abs(grid_depths - center)))])
-    return rows
+    # A folded traversal can contain two anatomically separate molecular bands.
+    # Never span the intervening granule layer and hilus with a single interval.
+    order = np.argsort(channel_depths)
+    positions = np.flatnonzero(molecular.to_numpy()[order])
+    groups = np.split(positions, np.flatnonzero(np.diff(positions) > 1) + 1)
+    rows = []
+    for group in groups:
+        depths = channel_depths[order[group]]
+        hit = np.flatnonzero(
+            (grid_depths >= depths.min()) & (grid_depths <= depths.max())
+        )
+        if not hit.size:
+            hit = [int(np.argmin(np.abs(grid_depths - depths.mean())))]
+        rows.extend(hit)
+    return np.unique(rows)
 
 
 def _interpolate_crossing(t0, y0, t1, y1, threshold):
@@ -237,6 +255,17 @@ def main(
     detection_layer: str = "hilar",
     reject_noise: bool = True,
     plot_model: bool = True,
+    *,
+    noise_events="auto",
+    noise_baseline_padding_s=None,
+    noise_exclusion_padding_s=None,
+    use_channel_tags=True,
+    bad_channels=None,
+    hilar_channel=None,
+    molecular_channels=None,
+    csd_layout="legacy",
+    max_hilar_channels=4,
+    shank=None,
 ):
     """
     Detect low-EMG dentate spike candidates and cluster their CSD profiles.
@@ -271,6 +300,30 @@ def main(
     reject_noise : bool, optional
         Use RippleNoise when available. False explicitly disables artifact
         rejection. A missing reference warns and continues without rejection.
+    noise_events : False, "auto", str, sequence of str, EpochArray or DataFrame
+        False or None skips annotation loading, baseline masking and peak exclusion.
+        "auto" preserves automatic IED discovery. Explicit CellExplorer names
+        (e.g. ["IED", "optoStim"]) must exist. Intervals use seconds on
+        the recording clock. DataFrames need start and stop columns.
+    noise_baseline_padding_s, noise_exclusion_padding_s : float, optional
+        Seconds of padding for the rolling baseline and peak exclusion respectively.
+        Defaults to legacy ied_padding_s and ied_exclusion_padding_s.
+    use_channel_tags : bool
+        False ignores channelTags. Provide detection_channel explicitly.
+    bad_channels : sequence of int, optional
+        Additional zero-based references excluded from CSD and review.
+    hilar_channel : int, optional
+        Hilar depth anchor for molecular detection. Hilar mode uses detection_channel.
+    molecular_channels : sequence of int, optional
+        Select a molecular band for sink measurement using mapped contact IDs.
+    csd_layout : {"legacy", "upper", "above_hilar", "through_hilar", "both"}
+        Legacy preserves the historical mapping. Upper stops at the first hilar
+        band. Above/through use all eligible contacts above/excluding or through/
+        including the anchor. Both keeps eligible contacts on both blades.
+    max_hilar_channels : int or None
+        Cap for legacy, upper and both. None keeps all hilar contacts.
+    shank : int, optional
+        Restrict CSD to this shank. By default use the selected detection shank.
     plot_model : bool, optional
         Plot the cross-validation scores. Disable for batch processing.
     roi : str, optional
@@ -367,15 +420,14 @@ def main(
         raise TypeError("exclude_fast_sinks must be True or False")
     if not np.isfinite(fast_sink_threshold_s) or fast_sink_threshold_s <= 0:
         raise ValueError("fast_sink_threshold_s must be positive and finite")
-    try:
-        tags = loading.load_channel_tags(basepath) or {}
-    except IndexError as exc:
-        raise FileNotFoundError(f"No *.session.mat found in {basepath}") from exc
-    except KeyError as exc:
-        if exc.args != ("channelTags",):
-            raise
-        tags = {}
+    tags = selection.channel_tags(basepath, use_channel_tags)
+    bad = sorted(
+        set(selection.tagged(tags, "Bad"))
+        | set(selection.channels(bad_channels, "bad_channels"))
+    )
     channel_tag = "Hil" if detection_layer == "hilar" else "Mol"
+    if detection_layer == "hilar" and detection_channel is None:
+        detection_channel = hilar_channel
     detection_channel = _resolve_channel(
         detection_channel, tags, channel_tag, "detection_channel"
     )
@@ -400,7 +452,62 @@ def main(
                 "Choose a noise channel distinct from the detection channel."
             )
 
-    # find event peaks
+    if detection_channel in bad or noise_channel in bad:
+        raise ValueError("Detection and reference channels must not be marked bad")
+    if detection_layer == "hilar":
+        if hilar_channel is not None and hilar_channel != detection_channel:
+            raise ValueError("hilar_channel conflicts with the hilar detection_channel")
+        hilar_channel = detection_channel
+    elif hilar_channel is None and csd_layout in ("above_hilar", "through_hilar"):
+        hilar_channel = _resolve_channel(None, tags, "Hil", "hilar_channel")
+
+    mapped_channels = get_mapped_channels(
+        basepath,
+        roi=roi,
+        shank=shank,
+        use_channel_tags=False,
+        bad_channels=bad,
+        csd_layout=csd_layout,
+        max_hilar_channels=max_hilar_channels,
+        hilar_channel=hilar_channel,
+        detection_channel=detection_channel,
+    )
+    if len(mapped_channels) < 2:
+        raise ValueError(
+            "CSD requires at least two usable contacts at distinct depths."
+        )
+    selection.warn_layer(mapped_channels, detection_channel, detection_layer)
+    mol_ids = selection.channels(molecular_channels, "molecular_channels")
+    if molecular_channels is not None and (
+        not mol_ids or not set(mol_ids).issubset(mapped_channels.channels)
+    ):
+        raise ValueError(
+            "molecular_channels must be a nonempty subset of mapped contacts"
+        )
+    if mol_ids:
+        non_mol = mapped_channels.loc[
+            mapped_channels.channels.isin(mol_ids)
+            & ~mapped_channels.region.str.contains(
+                "DGmol|molecular", case=False, na=False
+            ),
+            "channels",
+        ]
+        if len(non_mol):
+            warnings.warn(
+                f"Manual sink contacts {non_mol.tolist()} differ from molecular region labels.",
+                RuntimeWarning,
+            )
+    if noise_baseline_padding_s is None:
+        noise_baseline_padding_s = ied_padding_s
+    if noise_exclusion_padding_s is None:
+        noise_exclusion_padding_s = ied_exclusion_padding_s
+    for pad in (noise_baseline_padding_s, noise_exclusion_padding_s):
+        if not np.isfinite(pad) or pad < 0:
+            raise ValueError("Noise-event padding must be finite and nonnegative")
+    noise_table, source = selection.annotated_events(
+        basepath, noise_events, load_ied_events
+    )
+
     peaks, properties, fs = find_event_peaks(
         basepath,
         detection_channel,
@@ -409,7 +516,8 @@ def main(
         threshold_method=threshold_method,
         rolling_window_s=rolling_window_s,
         rolling_step_s=rolling_step_s,
-        ied_padding_s=ied_padding_s,
+        ied_padding_s=noise_baseline_padding_s,
+        ied_intervals=noise_table[["start", "stop"]].to_numpy(dtype=float),
         detection_layer=detection_layer,
     )
     n_detected_raw = len(peaks)
@@ -417,26 +525,14 @@ def main(
         raise ValueError(
             "No low-EMG peaks survived detection. Check channels, detection_layer and peak_thresh."
         )
-    ied_events = load_ied_events(basepath, manual_events=True, remove_flags=True)
-    if threshold_method == "global_sd" and not ied_events.attrs.get("filename"):
-        warnings.warn("No IED annotations. IED exclusion is inactive.", RuntimeWarning)
-    peaks, properties, annotated_ied_mask = _exclude_annotated_ied_peaks(
-        peaks,
-        properties,
-        ied_events,
-        padding_s=ied_exclusion_padding_s,
+    peaks, properties, noise_mask = _exclude_noise_peaks(
+        peaks, properties, noise_table, padding_s=noise_exclusion_padding_s
     )
-    n_annotated_ied_excluded = int(annotated_ied_mask.sum())
     if not len(peaks):
-        raise ValueError("No detected events remain after annotated IED exclusion")
-
-    # get the channels in the best shank
-    mapped_channels = get_mapped_channels(basepath, roi=roi)
-
-    if len(mapped_channels) < 2:
         raise ValueError(
-            "CSD requires at least two usable contacts at distinct depths."
+            "No detected events remain after annotated noise-event exclusion"
         )
+
     # get the coordinates of the channels
     chan_map = mapped_channels["channels"].values
     shank = mapped_channels["shank"].values[0]
@@ -461,7 +557,7 @@ def main(
     # initialize the CSD array using the  KCSD
     csd_all = compute_event_csd(event_mat, coords, reuse_kernel=True)
     estm_x = np.linspace(0, coords.max(), csd_all.shape[0])
-    molecular_rows = _molecular_grid_rows(mapped_channels, estm_x, tags)
+    molecular_rows = _molecular_grid_rows(mapped_channels, estm_x, tags, mol_ids)
     sink_features = measure_csd_sink_features(
         csd_all,
         lags,
@@ -606,18 +702,35 @@ def main(
     ds = xr.Dataset(
         {"csd": csd_da, "lfp": lfp_da, "pca": pca_da, "recon_pca": reconstructed_pca_da}
     )
+    event_metrics.attrs["channel_selection"] = dict(
+        bad_channels=bad,
+        shank=int(shank),
+        csd_layout=csd_layout,
+        max_hilar_channels=max_hilar_channels,
+        use_channel_tags=bool(use_channel_tags),
+        molecular_channels=mol_ids,
+        hilar_channel=hilar_channel,
+    )
+    is_ied = source in ("IED", "interictal_spikes_offline")
     ds.attrs.update(
-        detector_version="0.1.0",
+        detector_version="0.2.0",
+        **event_metrics.attrs["channel_selection"],
         threshold_method=threshold_method,
         peak_thresh=peak_thresh,
         detection_layer=detection_layer,
         event_lag=float(event_lag),
         noise_rejection_enabled=noise_channel is not None,
         n_detected_raw=int(n_detected_raw),
-        ied_annotation_available=bool(ied_events.attrs.get("filename")),
-        n_annotated_ied_events=int(len(ied_events)),
-        n_annotated_ied_excluded=n_annotated_ied_excluded,
-        ied_exclusion_padding_s=float(ied_exclusion_padding_s),
+        noise_event_source=source,
+        noise_events_enabled=source not in ("off", "unavailable"),
+        n_noise_events=len(noise_table),
+        n_noise_excluded=int(noise_mask.sum()),
+        noise_baseline_padding_s=float(noise_baseline_padding_s),
+        noise_exclusion_padding_s=float(noise_exclusion_padding_s),
+        ied_annotation_available=is_ied,
+        n_annotated_ied_events=len(noise_table) if is_ied else 0,
+        n_annotated_ied_excluded=int(noise_mask.sum()) if is_ied else 0,
+        ied_exclusion_padding_s=float(noise_exclusion_padding_s),
         exclude_fast_sinks=bool(exclude_fast_sinks),
         fast_sink_threshold_s=float(fast_sink_threshold_s),
         sink_search_window_s=float(sink_search_window_s),
@@ -629,7 +742,7 @@ def main(
         ds.attrs.update(
             rolling_window_s=rolling_window_s,
             rolling_step_s=rolling_step_s,
-            ied_padding_s=ied_padding_s,
+            ied_padding_s=noise_baseline_padding_s,
         )
 
     return event_metrics, ds
@@ -1057,8 +1170,13 @@ def find_event_peaks(
     ied_padding_s=0.1,
     ied_intervals=None,
     detection_layer="hilar",
+    *,
+    noise_events="auto",
+    noise_baseline_padding_s=None,
 ):
-    """Detect peaks with global SD or an IED-excluded rolling MAD baseline.
+    """Detect peaks with global SD or an annotation-masked rolling MAD baseline.
+
+    noise_events controls only baseline masking here. Use main for peak exclusions.
 
     ``ied_intervals`` may be supplied as start/stop pairs; otherwise rolling
     mode reads this session's IED annotations. Missing annotations warn and
@@ -1070,6 +1188,12 @@ def find_event_peaks(
     Peak heights are magnitudes in molecular mode; ``filtered_peak_voltage``
     retains the original sign. Noise rejection and width rules are unchanged.
     """
+    if noise_baseline_padding_s is not None:
+        ied_padding_s = noise_baseline_padding_s
+    if ied_intervals is not None and not (
+        isinstance(noise_events, str) and noise_events == "auto"
+    ):
+        raise ValueError("Specify noise_events or ied_intervals, not both.")
     if threshold_method not in {"global_sd", "rolling_mad"}:
         raise ValueError("threshold_method must be 'global_sd' or 'rolling_mad'")
     if detection_layer not in {"hilar", "molecular"}:
@@ -1100,11 +1224,13 @@ def find_event_peaks(
         )[:, None]
         runs = [(0, len(ts))]
     else:
-        intervals = (
-            _load_ied_baseline_intervals(basepath)
-            if ied_intervals is None
-            else ied_intervals
-        )
+        if ied_intervals is None:
+            table, _ = selection.annotated_events(
+                basepath, noise_events, load_ied_events
+            )
+            intervals = table[["start", "stop"]].to_numpy(dtype=float)
+        else:
+            intervals = ied_intervals
         normed_sig, runs = _rolling_mad_zscore(
             sig_filt,
             ts,
@@ -1151,6 +1277,12 @@ def get_mapped_channels(
     roi: str | list[str] | tuple[str, ...] = "CA1slm|DG|Dg|Dentate",
     *,
     shank: int | None = None,
+    detection_channel=None,
+    hilar_channel=None,
+    bad_channels=None,
+    use_channel_tags=True,
+    csd_layout="legacy",
+    max_hilar_channels=4,
 ) -> pd.DataFrame:
     """Return mapped non-bad ROI channels from the best available shank.
 
@@ -1180,16 +1312,32 @@ def get_mapped_channels(
     """
     # load the probe metadata (coordinates, shank, region, channels)
     probe_metadata = get_probe_metadata(basepath)
-    try:
-        channel_tags = loading.load_channel_tags(basepath) or {}
-    except (FileNotFoundError, IndexError, KeyError):
-        channel_tags = {}
-    bad_channels = (
-        np.asarray(channel_tags.get("Bad", {}).get("channels", []), dtype=int).reshape(
-            -1
-        )
-        - 1
+    tags = selection.channel_tags(basepath, use_channel_tags)
+    bad_channels = set(selection.channels(bad_channels, "bad_channels")) | set(
+        selection.tagged(tags, "Bad")
     )
+    if not bad_channels.issubset(probe_metadata.channels):
+        raise ValueError("bad_channels contains unknown channel IDs")
+    if hilar_channel is None and csd_layout in ("above_hilar", "through_hilar"):
+        hilar_channel = _resolve_channel(None, tags, "Hil", "hilar_channel")
+    for channel in (detection_channel, hilar_channel):
+        if channel is None:
+            continue
+        channel = _resolve_channel(channel, {}, "", "channel")
+        rows = probe_metadata.loc[probe_metadata.channels == channel]
+        if len(rows) != 1 or channel in bad_channels:
+            raise ValueError(f"Expected one usable probe contact for channel {channel}")
+        if shank is not None and shank != rows.shank.item():
+            raise ValueError(
+                "Detection channel, hilar anchor and CSD must use the same shank"
+            )
+        shank = rows.shank.item()
+    if detection_channel is not None:
+        probe_metadata.attrs["detection_region"] = str(
+            probe_metadata.loc[
+                probe_metadata.channels == detection_channel, "region"
+            ].item()
+        )
     if isinstance(roi, str):
         roi_patterns = roi.split("|")
     else:
@@ -1247,20 +1395,12 @@ def get_mapped_channels(
     # restrict probe metadata to the best shank and region of interest
     probe_metadata = probe_metadata.loc[idx]
 
-    # restrict region with 'hil' to the first four after DGg
-    # mask for hil/Hil/etc.
-    hil_mask = probe_metadata["region"].str.contains("hil", case=False, na=False)
-
-    # indices of the first four hil rows
-    keep_hil_idx = probe_metadata.loc[hil_mask].head(4).index
-
-    # keep all non-hil rows + only the first four hil rows
-    probe_metadata = probe_metadata.loc[
-        ~hil_mask | probe_metadata.index.isin(keep_hil_idx)
-    ].reset_index(drop=True)
-    mapped_channels = get_monotonic_channels(probe_metadata)
-
-    return mapped_channels
+    mapped = selection.select_layout(
+        probe_metadata, csd_layout, hilar_channel, max_hilar_channels
+    )
+    if csd_layout == "legacy":
+        mapped = get_monotonic_channels(mapped)
+    return mapped
 
 
 def get_peak_window(basepath, peaks, shank, chan_map=None, window=(-0.025, 0.025)):
@@ -1278,3 +1418,132 @@ def get_peak_window(basepath, peaks, shank, chan_map=None, window=(-0.025, 0.025
         window=window,
         return_average=False,
     )
+
+
+def plot_channel_map(
+    basepath,
+    *,
+    detection_layer="hilar",
+    detection_channel=None,
+    hilar_channel=None,
+    molecular_channels=None,
+    bad_channels=None,
+    noise_channel=None,
+    reject_noise=True,
+    use_channel_tags=True,
+    csd_layout="legacy",
+    max_hilar_channels=4,
+    shank=None,
+    roi="CA1slm|DG|Dg|Dentate",
+):
+    """Plot every contact on the classification shank at the recorded x/y position."""
+    import matplotlib.pyplot as plt
+
+    tags = selection.channel_tags(basepath, use_channel_tags)
+    active = {"hilar": "Hil", "molecular": "Mol"}[detection_layer]
+    bad = set(selection.channels(bad_channels, "bad_channels")) | set(
+        selection.tagged(tags, "Bad")
+    )
+    roles = {}
+    for tag, override in (
+        ("Hil", hilar_channel),
+        ("Mol", None),
+        ("RippleNoise", noise_channel),
+    ):
+        if tag == "RippleNoise" and not reject_noise:
+            continue
+        if tag == active:
+            override = detection_channel if detection_channel is not None else override
+        ids = (
+            selection.tagged(tags, tag)
+            if override is None
+            else selection.channels(override, tag)
+        )
+        for ch in ids:
+            roles.setdefault(ch, []).append(tag)
+    chosen = [i for i, names in roles.items() if active in names]
+    channel = chosen[0] if len(chosen) == 1 else None
+    if detection_layer == "hilar":
+        hilar_channel = channel
+    mapped = get_mapped_channels(
+        basepath,
+        roi=roi,
+        shank=shank,
+        detection_channel=channel,
+        hilar_channel=hilar_channel,
+        bad_channels=sorted(bad),
+        use_channel_tags=use_channel_tags,
+        csd_layout=csd_layout,
+        max_hilar_channels=max_hilar_channels,
+    )
+    if mapped.empty:
+        raise ValueError("No contacts in this CSD layout")
+    if channel is not None:
+        selection.warn_layer(mapped, channel, detection_layer)
+    else:
+        warnings.warn("Choose one detection_channel and rerun the map", RuntimeWarning)
+    probe = get_probe_metadata(basepath)
+    probe = probe.loc[probe.shank == mapped.shank.iloc[0]]
+    selected = set(mapped.channels)
+    for ch, names in roles.items():
+        if ch not in probe.channels.values:
+            print(f"Ch {ch} ({', '.join(names)}) is outside this shank.")
+        elif ch != channel and ("Hil" in names or "Mol" in names):
+            region = str(probe.loc[probe.channels == ch, "region"].iloc[0])
+            if ("Mol" in names and "mol" not in region.lower()) or (
+                "Hil" in names and "hil" not in region.lower()
+            ):
+                warnings.warn(
+                    f"Channel {ch} ({', '.join(names)}) is labeled {region}. Check the probe map.",
+                    RuntimeWarning,
+                )
+    mol = set(selection.channels(molecular_channels, "molecular_channels"))
+    if mol - selected:
+        raise ValueError(f"Molecular contacts outside layout: {sorted(mol - selected)}")
+    fig, ax = plt.subplots(figsize=(7, max(5, 0.24 * len(probe))))
+    center = float(probe.x.mean())
+    for row in probe.itertuples():
+        ch = row.channels
+        names = roles.get(ch, [])
+        color = (
+            "#b45512"
+            if ch in bad
+            else "red"
+            if {"Hil", "Mol"}.intersection(names)
+            else "#1e506b"
+            if ch in selected
+            else "#858585"
+        )
+        marker = "x" if ch in bad else "o"
+        style = (
+            {}
+            if ch in selected or ch in bad
+            else {"facecolors": "none", "edgecolors": color}
+        )
+        ax.scatter(row.x, row.y, s=32, marker=marker, **(style or {"color": color}))
+        left = row.x < center
+        parts = [f"Ch {ch}", str(row.region), *names]
+        if ch in mol:
+            parts.append("sink")
+        if ch in bad:
+            parts.append("bad")
+        ax.annotate(
+            "  ".join(parts),
+            (row.x, row.y),
+            xytext=(-7 if left else 7, 0),
+            textcoords="offset points",
+            ha="right" if left else "left",
+            va="center",
+            color=color,
+            fontsize=8,
+            weight="bold" if active in names else "normal",
+        )
+    ax.set(
+        xlabel="Probe x (µm)",
+        ylabel="Probe y (µm)",
+        title=f"Shank {mapped.shank.iloc[0]}   |   {csd_layout}   |   {len(mapped)} CSD contacts",
+    )
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    return fig, ax
