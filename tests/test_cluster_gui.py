@@ -14,7 +14,8 @@ class _FakeEpochArray:
         self.data = np.asarray(data)
         self.was_merged = False
 
-    def merge(self):
+    def merge(self, *, gap):
+        self.gap = gap
         self.was_merged = True
         return self
 
@@ -82,6 +83,7 @@ def test_hilar_cluster_loader_uses_only_event_windows_and_hil_shank(monkeypatch)
     assert loader_call["channels"] == [3, 4]
     assert loader_call["ext"] == "lfp"
     assert loader_call["epoch"].was_merged
+    assert loader_call["epoch"].gap == pytest.approx(2 / 1000)
     np.testing.assert_allclose(
         loader_call["epoch"].data,
         [[0.898, 1.102], [2.898, 3.102]],

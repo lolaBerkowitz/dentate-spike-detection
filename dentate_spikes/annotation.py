@@ -227,7 +227,8 @@ def _load_hilar_cluster_averages(
             event_peaks + window[1] + sample_padding,
         )
     )
-    load_epochs = nel.EpochArray(load_intervals).merge()
+    # Nearly touching windows can load the same boundary sample twice.
+    load_epochs = nel.EpochArray(load_intervals).merge(gap=sample_padding)
     lfp = npy.io.LFPLoader(
         basepath=basepath,
         channels=channels,
@@ -795,7 +796,7 @@ def save_ds_epoch(
     data[event_label] = {}
     data[event_label]["detectorinfo"] = {}
     data[event_label]["detectorinfo"]["detectorname"] = "dentate_spikes.detection.main"
-    data[event_label]["detectorinfo"]["version"] = "0.2.0"
+    data[event_label]["detectorinfo"]["version"] = "0.2.1"
     data[event_label]["timestamps"] = ds_epoch.data
     data[event_label]["peaks"] = ds_epoch.peaks
     data[event_label]["amplitudes"] = peak_voltage

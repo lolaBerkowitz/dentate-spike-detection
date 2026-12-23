@@ -713,7 +713,7 @@ def main(
     )
     is_ied = source in ("IED", "interictal_spikes_offline")
     ds.attrs.update(
-        detector_version="0.2.0",
+        detector_version="0.2.1",
         **event_metrics.attrs["channel_selection"],
         threshold_method=threshold_method,
         peak_thresh=peak_thresh,

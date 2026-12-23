@@ -576,7 +576,8 @@ def plot_session_csd_summary(
             all_events + window[1] + sample_padding,
         )
     )
-    load_epochs = nel.EpochArray(load_intervals).merge()
+    # Nearly touching windows can load the same boundary sample twice.
+    load_epochs = nel.EpochArray(load_intervals).merge(gap=sample_padding)
     lfp = npy.io.LFPLoader(
         basepath,
         channels=channels,
